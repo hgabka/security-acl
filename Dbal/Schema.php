@@ -13,11 +13,21 @@ namespace Symfony\Component\Security\Acl\Dbal;
 
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
+use Doctrine\DBAL\Schema\Column;
+use Doctrine\DBAL\Schema\ForeignKeyConstraint;
+use Doctrine\DBAL\Schema\ForeignKeyConstraint\ReferentialAction;
+use Doctrine\DBAL\Schema\Index;
+use Doctrine\DBAL\Schema\Index\IndexType;
+use Doctrine\DBAL\Schema\PrimaryKeyConstraint;
 use Doctrine\DBAL\Schema\Schema as BaseSchema;
 use Doctrine\DBAL\Schema\SchemaConfig;
+use Doctrine\DBAL\Schema\Table;
 
 /**
  * The schema used for the ACL system.
+ *
+ * The tables are built with the editor API of doctrine/dbal 4.5+ (the former createTable()/addColumn()/
+ * setPrimaryKey() calls are deprecated and removed in DBAL 5).
  *
  * @author Johannes M. Schmitt <schmittjoh@gmail.com>
  */
@@ -31,18 +41,16 @@ final class Schema extends BaseSchema
      */
     public function __construct(array $options, ?Connection $connection = null)
     {
-        $schemaConfig = $this->createSchemaConfig($connection);
-
-        parent::__construct([], [], $schemaConfig);
-
         $this->options = $options;
         $this->platform = $connection ? $connection->getDatabasePlatform() : null;
 
-        $this->addClassTable();
-        $this->addSecurityIdentitiesTable();
-        $this->addObjectIdentitiesTable();
-        $this->addObjectIdentityAncestorsTable();
-        $this->addEntryTable();
+        parent::__construct([
+            $this->addClassTable(),
+            $this->addSecurityIdentitiesTable(),
+            $this->addObjectIdentitiesTable(),
+            $this->addObjectIdentityAncestorsTable(),
+            $this->addEntryTable(),
+        ], [], $this->createSchemaConfig($connection));
     }
 
     /**
@@ -60,112 +68,190 @@ final class Schema extends BaseSchema
     }
 
     /**
-     * Adds the class table to the schema.
+     * Builds the class table.
      */
-    protected function addClassTable()
+    protected function addClassTable(): Table
     {
-        $table = $this->createTable($this->options['class_table_name']);
-        $table->addColumn('id', 'integer', ['unsigned' => true, 'autoincrement' => true]);
-        $table->addColumn('class_type', 'string', ['length' => 200]);
-        $table->setPrimaryKey(['id']);
-        $table->addUniqueIndex(['class_type']);
+        return Table::editor()
+            ->setUnquotedName($this->options['class_table_name'])
+            ->setColumns(
+                $this->idColumn(),
+                $this->column('class_type', 'string', ['length' => 200]),
+            )
+            ->setPrimaryKeyConstraint($this->primaryKey('id'))
+            ->addIndex($this->index($this->options['class_table_name'], ['class_type'], true))
+            ->create()
+        ;
     }
 
     /**
-     * Adds the entry table to the schema.
+     * Builds the entry table.
      */
-    protected function addEntryTable()
+    protected function addEntryTable(): Table
     {
-        $table = $this->createTable($this->options['entry_table_name']);
-
-        $table->addColumn('id', 'integer', ['unsigned' => true, 'autoincrement' => true]);
-        $table->addColumn('class_id', 'integer', ['unsigned' => true]);
-        $table->addColumn('object_identity_id', 'integer', ['unsigned' => true, 'notnull' => false]);
-        $table->addColumn('field_name', 'string', ['length' => 50, 'notnull' => false]);
-        $table->addColumn('ace_order', 'smallint', ['unsigned' => true]);
-        $table->addColumn('security_identity_id', 'integer', ['unsigned' => true]);
-        $table->addColumn('mask', 'integer');
-        $table->addColumn('granting', 'boolean');
-        $table->addColumn('granting_strategy', 'string', ['length' => 30]);
-        $table->addColumn('audit_success', 'boolean');
-        $table->addColumn('audit_failure', 'boolean');
-
-        $table->setPrimaryKey(['id']);
-        $table->addUniqueIndex(['class_id', 'object_identity_id', 'field_name', 'ace_order']);
-        $table->addIndex(['class_id', 'object_identity_id', 'security_identity_id']);
-
-        $table->addForeignKeyConstraint($this->options['class_table_name'], ['class_id'], ['id'], ['onDelete' => 'CASCADE', 'onUpdate' => 'CASCADE']);
-        $table->addForeignKeyConstraint($this->options['oid_table_name'], ['object_identity_id'], ['id'], ['onDelete' => 'CASCADE', 'onUpdate' => 'CASCADE']);
-        $table->addForeignKeyConstraint($this->options['sid_table_name'], ['security_identity_id'], ['id'], ['onDelete' => 'CASCADE', 'onUpdate' => 'CASCADE']);
+        return Table::editor()
+            ->setUnquotedName($this->options['entry_table_name'])
+            ->setColumns(
+                $this->idColumn(),
+                $this->column('class_id', 'integer', ['unsigned' => true]),
+                $this->column('object_identity_id', 'integer', ['unsigned' => true, 'notnull' => false]),
+                $this->column('field_name', 'string', ['length' => 50, 'notnull' => false]),
+                $this->column('ace_order', 'smallint', ['unsigned' => true]),
+                $this->column('security_identity_id', 'integer', ['unsigned' => true]),
+                $this->column('mask', 'integer'),
+                $this->column('granting', 'boolean'),
+                $this->column('granting_strategy', 'string', ['length' => 30]),
+                $this->column('audit_success', 'boolean'),
+                $this->column('audit_failure', 'boolean'),
+            )
+            ->setPrimaryKeyConstraint($this->primaryKey('id'))
+            ->addIndex($this->index($this->options['entry_table_name'], ['class_id', 'object_identity_id', 'field_name', 'ace_order'], true))
+            ->addIndex($this->index($this->options['entry_table_name'], ['class_id', 'object_identity_id', 'security_identity_id']))
+            ->addForeignKeyConstraint($this->foreignKey($this->options['entry_table_name'], $this->options['class_table_name'], 'class_id', ReferentialAction::CASCADE))
+            ->addForeignKeyConstraint($this->foreignKey($this->options['entry_table_name'], $this->options['oid_table_name'], 'object_identity_id', ReferentialAction::CASCADE))
+            ->addForeignKeyConstraint($this->foreignKey($this->options['entry_table_name'], $this->options['sid_table_name'], 'security_identity_id', ReferentialAction::CASCADE))
+            ->create()
+        ;
     }
 
     /**
-     * Adds the object identity table to the schema.
+     * Builds the object identity table.
      */
-    protected function addObjectIdentitiesTable()
+    protected function addObjectIdentitiesTable(): Table
     {
-        $table = $this->createTable($this->options['oid_table_name']);
-
-        $table->addColumn('id', 'integer', ['unsigned' => true, 'autoincrement' => true]);
-        $table->addColumn('class_id', 'integer', ['unsigned' => true]);
-        $table->addColumn('object_identifier', 'string', ['length' => 100]);
-        $table->addColumn('parent_object_identity_id', 'integer', ['unsigned' => true, 'notnull' => false]);
-        $table->addColumn('entries_inheriting', 'boolean');
-
-        $table->setPrimaryKey(['id']);
-        $table->addUniqueIndex(['object_identifier', 'class_id']);
-        $table->addIndex(['parent_object_identity_id']);
-
-        $table->addForeignKeyConstraint($table->getName(), ['parent_object_identity_id'], ['id']);
+        return Table::editor()
+            ->setUnquotedName($this->options['oid_table_name'])
+            ->setColumns(
+                $this->idColumn(),
+                $this->column('class_id', 'integer', ['unsigned' => true]),
+                $this->column('object_identifier', 'string', ['length' => 100]),
+                $this->column('parent_object_identity_id', 'integer', ['unsigned' => true, 'notnull' => false]),
+                $this->column('entries_inheriting', 'boolean'),
+            )
+            ->setPrimaryKeyConstraint($this->primaryKey('id'))
+            ->addIndex($this->index($this->options['oid_table_name'], ['object_identifier', 'class_id'], true))
+            ->addIndex($this->index($this->options['oid_table_name'], ['parent_object_identity_id']))
+            ->addForeignKeyConstraint($this->foreignKey($this->options['oid_table_name'], $this->options['oid_table_name'], 'parent_object_identity_id'))
+            ->create()
+        ;
     }
 
     /**
-     * Adds the object identity relation table to the schema.
+     * Builds the object identity relation table.
      */
-    protected function addObjectIdentityAncestorsTable()
+    protected function addObjectIdentityAncestorsTable(): Table
     {
-        $table = $this->createTable($this->options['oid_ancestors_table_name']);
-
-        $table->addColumn('object_identity_id', 'integer', ['unsigned' => true]);
-        $table->addColumn('ancestor_id', 'integer', ['unsigned' => true]);
-
-        $table->setPrimaryKey(['object_identity_id', 'ancestor_id']);
-
-        $action = 'CASCADE';
+        $action = ReferentialAction::CASCADE;
         if ($this->platform instanceof SQLServerPlatform) {
             // MS SQL Server does not support recursive cascading
-            $action = 'NO ACTION';
+            $action = ReferentialAction::NO_ACTION;
         }
-        $table->addForeignKeyConstraint($this->options['oid_table_name'], ['object_identity_id'], ['id'], ['onDelete' => $action, 'onUpdate' => $action]);
-        $table->addForeignKeyConstraint($this->options['oid_table_name'], ['ancestor_id'], ['id'], ['onDelete' => $action, 'onUpdate' => $action]);
+
+        return Table::editor()
+            ->setUnquotedName($this->options['oid_ancestors_table_name'])
+            ->setColumns(
+                $this->column('object_identity_id', 'integer', ['unsigned' => true]),
+                $this->column('ancestor_id', 'integer', ['unsigned' => true]),
+            )
+            ->setPrimaryKeyConstraint($this->primaryKey('object_identity_id', 'ancestor_id'))
+            ->addForeignKeyConstraint($this->foreignKey($this->options['oid_ancestors_table_name'], $this->options['oid_table_name'], 'object_identity_id', $action))
+            ->addForeignKeyConstraint($this->foreignKey($this->options['oid_ancestors_table_name'], $this->options['oid_table_name'], 'ancestor_id', $action))
+            ->create()
+        ;
     }
 
     /**
-     * Adds the security identity table to the schema.
+     * Builds the security identity table.
      */
-    protected function addSecurityIdentitiesTable()
+    protected function addSecurityIdentitiesTable(): Table
     {
-        $table = $this->createTable($this->options['sid_table_name']);
+        return Table::editor()
+            ->setUnquotedName($this->options['sid_table_name'])
+            ->setColumns(
+                $this->idColumn(),
+                $this->column('identifier', 'string', ['length' => 200]),
+                $this->column('username', 'boolean'),
+            )
+            ->setPrimaryKeyConstraint($this->primaryKey('id'))
+            ->addIndex($this->index($this->options['sid_table_name'], ['identifier', 'username'], true))
+            ->create()
+        ;
+    }
 
-        $table->addColumn('id', 'integer', ['unsigned' => true, 'autoincrement' => true]);
-        $table->addColumn('identifier', 'string', ['length' => 200]);
-        $table->addColumn('username', 'boolean');
+    private function idColumn(): Column
+    {
+        return $this->column('id', 'integer', ['unsigned' => true, 'autoincrement' => true]);
+    }
 
-        $table->setPrimaryKey(['id']);
-        $table->addUniqueIndex(['identifier', 'username']);
+    private function column(string $name, string $type, array $options = []): Column
+    {
+        $editor = Column::editor()->setUnquotedName($name)->setTypeName($type);
+
+        if (isset($options['length'])) {
+            $editor->setLength($options['length']);
+        }
+        if ($options['unsigned'] ?? false) {
+            $editor->setUnsigned(true);
+        }
+        if ($options['autoincrement'] ?? false) {
+            $editor->setAutoincrement(true);
+        }
+        if (false === ($options['notnull'] ?? true)) {
+            $editor->setNotNull(false);
+        }
+
+        return $editor->create();
+    }
+
+    private function primaryKey(string ...$columns): PrimaryKeyConstraint
+    {
+        return PrimaryKeyConstraint::editor()->setUnquotedColumnNames(...$columns)->create();
+    }
+
+    private function index(string $table, array $columns, bool $unique = false): Index
+    {
+        $editor = Index::editor()
+            ->setUnquotedName($this->generateName($unique ? 'UNIQ' : 'IDX', $table, $columns))
+            ->setUnquotedColumnNames(...$columns)
+        ;
+
+        if ($unique) {
+            $editor->setType(IndexType::UNIQUE);
+        }
+
+        return $editor->create();
+    }
+
+    private function foreignKey(string $table, string $referencedTable, string $column, ?ReferentialAction $action = null): ForeignKeyConstraint
+    {
+        $editor = ForeignKeyConstraint::editor()
+            ->setUnquotedName($this->generateName('FK', $table, [$column]))
+            ->setUnquotedReferencingColumnNames($column)
+            ->setUnquotedReferencedTableName($referencedTable)
+            ->setUnquotedReferencedColumnNames('id')
+        ;
+
+        if (null !== $action) {
+            $editor->setOnDeleteAction($action)->setOnUpdateAction($action);
+        }
+
+        return $editor->create();
+    }
+
+    /**
+     * The same identifier the DBAL generated for the unnamed indexes and foreign keys of the former createTable() based
+     * schema (prefix_ + the upper-case CRC32 hashes of the table and the column names), so the names of the existing
+     * ACL tables do not change.
+     */
+    private function generateName(string $prefix, string $table, array $columns): string
+    {
+        $hash = implode('', array_map(static fn (string $name): string => dechex(crc32($name)), [$table, ...$columns]));
+
+        return strtoupper(substr($prefix.'_'.$hash, 0, 63));
     }
 
     private function createSchemaConfig(?Connection $connection): ?SchemaConfig
     {
-        if (null === $connection) {
-            return null;
-        }
-
-        $schemaManager = method_exists($connection, 'createSchemaManager')
-            ? $connection->createSchemaManager()
-            : $connection->getSchemaManager()
-        ;
-
-        return $schemaManager->createSchemaConfig();
+        return $connection?->createSchemaManager()->createSchemaConfig();
     }
 }
