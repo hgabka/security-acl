@@ -12,6 +12,7 @@
 namespace Symfony\Component\Security\Acl\Dbal;
 
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
 use Doctrine\DBAL\Schema\Column;
 use Doctrine\DBAL\Schema\ForeignKeyConstraint;
@@ -20,8 +21,8 @@ use Doctrine\DBAL\Schema\Index;
 use Doctrine\DBAL\Schema\Index\IndexType;
 use Doctrine\DBAL\Schema\PrimaryKeyConstraint;
 use Doctrine\DBAL\Schema\Schema as BaseSchema;
-use Doctrine\DBAL\Schema\SchemaConfig;
 use Doctrine\DBAL\Schema\Table;
+use ReflectionMethod;
 
 /**
  * The schema used for the ACL system.
@@ -31,10 +32,12 @@ use Doctrine\DBAL\Schema\Table;
  *
  * @author Johannes M. Schmitt <schmittjoh@gmail.com>
  */
-final class Schema extends BaseSchema
+final class Schema
 {
     protected $options;
     protected $platform;
+
+    private BaseSchema $schema;
 
     /**
      * @param array $options the names for tables
@@ -44,26 +47,51 @@ final class Schema extends BaseSchema
         $this->options = $options;
         $this->platform = $connection ? $connection->getDatabasePlatform() : null;
 
-        parent::__construct([
+        $tables = [
             $this->addClassTable(),
             $this->addSecurityIdentitiesTable(),
             $this->addObjectIdentitiesTable(),
             $this->addObjectIdentityAncestorsTable(),
             $this->addEntryTable(),
-        ], [], $this->createSchemaConfig($connection));
+        ];
+
+        // DBAL's Schema is final by now and its constructor is internal: the editor builds it
+        $this->schema = BaseSchema::editor()->setTables(...$tables)->create();
     }
 
     /**
-     * Merges ACL schema with the given schema.
+     * @return list<Table>
      */
-    public function addToSchema(BaseSchema $schema)
+    public function getTables(): array
     {
-        foreach ($this->getTables() as $table) {
-            $schema->_addTable($table);
-        }
+        return $this->schema->getTables();
+    }
 
-        foreach ($this->getSequences() as $sequence) {
-            $schema->_addSequence($sequence);
+    /**
+     * @return list<string> the SQL statements that create the ACL tables
+     */
+    public function toSql(AbstractPlatform $platform): array
+    {
+        return $this->schema->toSql($platform);
+    }
+
+    /**
+     * @return list<string> the SQL statements that drop the ACL tables
+     */
+    public function toDropSql(AbstractPlatform $platform): array
+    {
+        return $this->schema->toDropSql($platform);
+    }
+
+    /**
+     * Merges ACL schema with the given schema (in place: the schema of the ORM is being generated).
+     */
+    public function addToSchema(BaseSchema $schema): void
+    {
+        // DBAL has no public way to add a table to an existing schema without the deprecated createTable()
+        $add = new ReflectionMethod(BaseSchema::class, '_addTable');
+        foreach ($this->getTables() as $table) {
+            $add->invoke($schema, $table);
         }
     }
 
@@ -248,10 +276,5 @@ final class Schema extends BaseSchema
         $hash = implode('', array_map(static fn (string $name): string => dechex(crc32($name)), [$table, ...$columns]));
 
         return strtoupper(substr($prefix.'_'.$hash, 0, 63));
-    }
-
-    private function createSchemaConfig(?Connection $connection): ?SchemaConfig
-    {
-        return $connection?->createSchemaManager()->createSchemaConfig();
     }
 }
